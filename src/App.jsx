@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { jsPDF } from "jspdf";
 import "./App.css";
-import { loadJobs, saveJobs, savePhoto, loadPhoto } from "./storage";
+import { loadJobs, saveJobs, savePhoto, loadPhoto, deletePhoto } from "./storage";
 
 const blankJob = { name: "", client: "", jobNumber: "", cratePrefix: "" };
 
@@ -51,37 +51,37 @@ function App() {
   const [saved, setSaved] = useState(true);
 
   useEffect(() => {
-  async function restoreJobs() {
-    try {
-      const storedJobs = await loadJobs();
-      setJobs(storedJobs);
-    } catch (error) {
-      console.error("Unable to load saved jobs:", error);
-    } finally {
-      setStorageReady(true);
+    async function restoreJobs() {
+      try {
+        const storedJobs = await loadJobs();
+        setJobs(storedJobs);
+      } catch (error) {
+        console.error("Unable to load saved jobs:", error);
+      } finally {
+        setStorageReady(true);
+      }
     }
-  }
 
-  restoreJobs();
-}, []);
+    restoreJobs();
+  }, []);
 
-useEffect(() => {
-  if (!storageReady) return;
+  useEffect(() => {
+    if (!storageReady) return;
 
-  setSaved(false);
+    setSaved(false);
 
-  const timer = setTimeout(async () => {
-    try {
-      await saveJobs(jobs);
-      setSaved(true);
-    } catch (error) {
-      console.error("Unable to save jobs:", error);
-      setSaved(false);
-    }
-  }, 500);
+    const timer = setTimeout(async () => {
+      try {
+        await saveJobs(jobs);
+        setSaved(true);
+      } catch (error) {
+        console.error("Unable to save jobs:", error);
+        setSaved(false);
+      }
+    }, 500);
 
-  return () => clearTimeout(timer);
-}, [jobs, storageReady]);
+    return () => clearTimeout(timer);
+  }, [jobs, storageReady]);
 
   const selectedJob = jobs.find(j => j.id === selectedJobId);
   const selectedCrate = selectedJob?.crates.find(c => c.id === selectedCrateId);
@@ -91,212 +91,216 @@ useEffect(() => {
   }
 
   async function exportJobPdf(job) {
-  const doc = new jsPDF();
-  const pageHeight = doc.internal.pageSize.getHeight();
-  const pageWidth = doc.internal.pageSize.getWidth();
-  const margin = 15;
-  let y = 20;
+    const doc = new jsPDF();
+    const pageHeight = doc.internal.pageSize.getHeight();
+    const pageWidth = doc.internal.pageSize.getWidth();
+    const margin = 15;
+    let y = 20;
 
-  function addPageIfNeeded(requiredHeight = 20) {
-    if (y + requiredHeight > pageHeight - 18) {
-      doc.addPage();
-      y = 20;
+    function addPageIfNeeded(requiredHeight = 20) {
+      if (y + requiredHeight > pageHeight - 18) {
+        doc.addPage();
+        y = 20;
+      }
     }
-  }
 
-  function photoToJpeg(dataUrl) {
-    return new Promise((resolve, reject) => {
-      const image = new Image();
+    function photoToJpeg(dataUrl) {
+      return new Promise((resolve, reject) => {
+        const image = new Image();
 
-      image.onload = () => {
-        const maxWidth = 1400;
-        const scale = Math.min(1, maxWidth / image.width);
+        image.onload = () => {
+          const maxWidth = 1400;
+          const scale = Math.min(1, maxWidth / image.width);
 
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.round(image.width * scale);
-        canvas.height = Math.round(image.height * scale);
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.round(image.width * scale);
+          canvas.height = Math.round(image.height * scale);
 
-        const context = canvas.getContext("2d");
+          const context = canvas.getContext("2d");
 
-        if (!context) {
-          reject(new Error("Unable to process image."));
-          return;
+          if (!context) {
+            reject(new Error("Unable to process image."));
+            return;
+          }
+
+          context.fillStyle = "#ffffff";
+          context.fillRect(0, 0, canvas.width, canvas.height);
+          context.drawImage(image, 0, 0, canvas.width, canvas.height);
+
+          resolve(canvas.toDataURL("image/jpeg", 0.72));
+        };
+
+        image.onerror = () => reject(new Error("Unable to load image."));
+        image.src = dataUrl;
+      });
+    }
+
+    async function addPhotoSection(photos, heading) {
+      if (!photos?.length) return;
+
+      addPageIfNeeded(15);
+
+      doc.setFontSize(11);
+      doc.setFont(undefined, "bold");
+      doc.text(heading, margin, y);
+      doc.setFont(undefined, "normal");
+      y += 7;
+
+      const gap = 6;
+      const imageWidth = (pageWidth - margin * 2 - gap) / 2;
+      const imageHeight = 58;
+
+      for (let index = 0; index < photos.length; index += 2) {
+        addPageIfNeeded(imageHeight + 9);
+
+        const pair = photos.slice(index, index + 2);
+
+        for (let position = 0; position < pair.length; position += 1) {
+          const photo = pair[position];
+
+          if (!photo?.id) continue;
+
+          try {
+            const data = photo.data || (await loadPhoto(photo.id));
+
+            if (!data) continue;
+
+            const jpeg = await photoToJpeg(data);
+            const x = margin + position * (imageWidth + gap);
+
+            doc.addImage(
+              jpeg,
+              "JPEG",
+              x,
+              y,
+              imageWidth,
+              imageHeight,
+              undefined,
+              "FAST"
+            );
+          } catch (error) {
+            console.error("Unable to add photo to PDF:", error);
+          }
         }
 
-        context.fillStyle = "#ffffff";
-        context.fillRect(0, 0, canvas.width, canvas.height);
-        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        y += imageHeight + 8;
+      }
+    }
 
-        resolve(canvas.toDataURL("image/jpeg", 0.72));
-      };
-
-      image.onerror = () => reject(new Error("Unable to load image."));
-      image.src = dataUrl;
-    });
-  }
-
-  async function addPhotoSection(photos, heading) {
-    if (!photos?.length) return;
-
-    addPageIfNeeded(15);
+    doc.setFontSize(22);
+    doc.setFont(undefined, "bold");
+    doc.text(job.name || "Inventory Report", margin, y);
+    y += 11;
 
     doc.setFontSize(11);
-    doc.setFont(undefined, "bold");
-    doc.text(heading, margin, y);
     doc.setFont(undefined, "normal");
+    doc.text(`Client: ${job.client || "Not entered"}`, margin, y);
     y += 7;
+    doc.text(`Job Number: ${job.jobNumber || "Not entered"}`, margin, y);
+    y += 7;
+    doc.text(`Report Date: ${new Date().toLocaleDateString()}`, margin, y);
+    y += 12;
 
-    const gap = 6;
-    const imageWidth = (pageWidth - margin * 2 - gap) / 2;
-    const imageHeight = 58;
+    for (let crateIndex = 0; crateIndex < (job.crates || []).length; crateIndex += 1) {
+      const crate = job.crates[crateIndex];
 
-    for (let index = 0; index < photos.length; index += 2) {
-      addPageIfNeeded(imageHeight + 9);
+      const crateName =
+        crate.id ||
+        crate.name ||
+        `${job.cratePrefix || "Crate"}-${String(crateIndex + 1).padStart(4, "0")}`;
 
-      const pair = photos.slice(index, index + 2);
+      addPageIfNeeded(30);
 
-      for (let position = 0; position < pair.length; position += 1) {
-        const photo = pair[position];
-
-        if (!photo?.data) continue;
-
-        try {
-          const jpeg = await photoToJpeg(photo.data);
-          const x = margin + position * (imageWidth + gap);
-
-          doc.addImage(
-            jpeg,
-            "JPEG",
-            x,
-            y,
-            imageWidth,
-            imageHeight,
-            undefined,
-            "FAST"
-          );
-        } catch (error) {
-          console.error("Unable to add photo to PDF:", error);
-        }
-      }
-
-      y += imageHeight + 8;
-    }
-  }
-
-  doc.setFontSize(22);
-  doc.setFont(undefined, "bold");
-  doc.text(job.name || "Inventory Report", margin, y);
-  y += 11;
-
-  doc.setFontSize(11);
-  doc.setFont(undefined, "normal");
-  doc.text(`Client: ${job.client || "Not entered"}`, margin, y);
-  y += 7;
-  doc.text(`Job Number: ${job.jobNumber || "Not entered"}`, margin, y);
-  y += 7;
-  doc.text(`Report Date: ${new Date().toLocaleDateString()}`, margin, y);
-  y += 12;
-
-  for (let crateIndex = 0; crateIndex < (job.crates || []).length; crateIndex += 1) {
-    const crate = job.crates[crateIndex];
-
-    const crateName =
-      crate.id ||
-      crate.name ||
-      `${job.cratePrefix || "Crate"}-${String(crateIndex + 1).padStart(4, "0")}`;
-
-    addPageIfNeeded(30);
-
-    doc.setFontSize(16);
-    doc.setFont(undefined, "bold");
-    doc.text(`Crate ${crateName}`, margin, y);
-    y += 8;
-
-    doc.setFontSize(10);
-    doc.setFont(undefined, "normal");
-    doc.text(
-      `${crate.photos?.length || 0} crate photos • ${crate.items?.length || 0} items`,
-      margin,
-      y
-    );
-    y += 9;
-
-    if (crate.notes) {
-      const crateNoteLines = doc.splitTextToSize(
-        `Crate Notes: ${crate.notes}`,
-        pageWidth - margin * 2
-      );
-
-      addPageIfNeeded(crateNoteLines.length * 5 + 5);
-      doc.text(crateNoteLines, margin, y);
-      y += crateNoteLines.length * 5 + 5;
-    }
-
-    await addPhotoSection(crate.photos, "Crate Photos");
-
-    for (const item of crate.items || []) {
-      addPageIfNeeded(35);
-
-      doc.setFontSize(12);
+      doc.setFontSize(16);
       doc.setFont(undefined, "bold");
-      doc.text(
-        item.description || item.name || item.id || "Unnamed Item",
-        margin + 5,
-        y
-      );
-      y += 7;
+      doc.text(`Crate ${crateName}`, margin, y);
+      y += 8;
 
       doc.setFontSize(10);
       doc.setFont(undefined, "normal");
+      doc.text(
+        `${crate.photos?.length || 0} crate photos • ${crate.items?.length || 0} items`,
+        margin,
+        y
+      );
+      y += 9;
 
-      const itemDetails = [
-        item.manufacturer && `Manufacturer: ${item.manufacturer}`,
-        item.model && `Model: ${item.model}`,
-        item.serial && `Serial Number: ${item.serial}`,
-        `Quantity: ${item.quantity || 1}`,
-        item.condition && `Condition: ${item.condition}`,
-        item.notes && `Notes: ${item.notes}`,
-      ].filter(Boolean);
-
-      for (const detail of itemDetails) {
-        const detailLines = doc.splitTextToSize(
-          detail,
-          pageWidth - margin * 2 - 10
+      if (crate.notes) {
+        const crateNoteLines = doc.splitTextToSize(
+          `Crate Notes: ${crate.notes}`,
+          pageWidth - margin * 2
         );
 
-        addPageIfNeeded(detailLines.length * 5 + 2);
-        doc.text(detailLines, margin + 5, y);
-        y += detailLines.length * 5 + 2;
+        addPageIfNeeded(crateNoteLines.length * 5 + 5);
+        doc.text(crateNoteLines, margin, y);
+        y += crateNoteLines.length * 5 + 5;
       }
 
-      await addPhotoSection(item.photos, "Item Photos");
-      y += 5;
+      await addPhotoSection(crate.photos, "Crate Photos");
+
+      for (const item of crate.items || []) {
+        addPageIfNeeded(35);
+
+        doc.setFontSize(12);
+        doc.setFont(undefined, "bold");
+        doc.text(
+          item.description || item.name || item.id || "Unnamed Item",
+          margin + 5,
+          y
+        );
+        y += 7;
+
+        doc.setFontSize(10);
+        doc.setFont(undefined, "normal");
+
+        const itemDetails = [
+          item.manufacturer && `Manufacturer: ${item.manufacturer}`,
+          item.model && `Model: ${item.model}`,
+          item.serial && `Serial Number: ${item.serial}`,
+          `Quantity: ${item.quantity || 1}`,
+          item.condition && `Condition: ${item.condition}`,
+          item.notes && `Notes: ${item.notes}`,
+        ].filter(Boolean);
+
+        for (const detail of itemDetails) {
+          const detailLines = doc.splitTextToSize(
+            detail,
+            pageWidth - margin * 2 - 10
+          );
+
+          addPageIfNeeded(detailLines.length * 5 + 2);
+          doc.text(detailLines, margin + 5, y);
+          y += detailLines.length * 5 + 2;
+        }
+
+        await addPhotoSection(item.photos, "Item Photos");
+        y += 5;
+      }
+
+      y += 8;
     }
 
-    y += 8;
+    const totalPages = doc.getNumberOfPages();
+
+    for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
+      doc.setPage(pageNumber);
+      doc.setFontSize(9);
+      doc.setFont(undefined, "normal");
+      doc.text(
+        `Page ${pageNumber} of ${totalPages}`,
+        pageWidth - margin,
+        pageHeight - 8,
+        { align: "right" }
+      );
+    }
+
+    const safeFileName = (job.name || "inventory")
+      .replace(/[^a-z0-9]/gi, "-")
+      .replace(/-+/g, "-")
+      .replace(/^-|-$/g, "");
+
+    doc.save(`${safeFileName}-Inventory.pdf`);
   }
-
-  const totalPages = doc.getNumberOfPages();
-
-  for (let pageNumber = 1; pageNumber <= totalPages; pageNumber += 1) {
-    doc.setPage(pageNumber);
-    doc.setFontSize(9);
-    doc.setFont(undefined, "normal");
-    doc.text(
-      `Page ${pageNumber} of ${totalPages}`,
-      pageWidth - margin,
-      pageHeight - 8,
-      { align: "right" }
-    );
-  }
-
-  const safeFileName = (job.name || "inventory")
-    .replace(/[^a-z0-9]/gi, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-
-  doc.save(`${safeFileName}-Inventory.pdf`);
-}
 
   function updateCrate(crate) {
     updateJob({ ...selectedJob, crates: selectedJob.crates.map(c => c.id === crate.id ? crate : c) });
@@ -315,6 +319,15 @@ useEffect(() => {
   function deleteJob(id) {
     const job = jobs.find(j => j.id === id);
     if (!confirm(`Delete job "${job.name}" and all crates, items, and photos?`)) return;
+
+    // Clean up every photo belonging to this job before dropping it.
+    job.crates.forEach(crate => {
+      crate.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
+      crate.items.forEach(item => {
+        item.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
+      });
+    });
+
     setJobs(jobs.filter(j => j.id !== id));
     setSelectedJobId("");
     setSelectedCrateId("");
@@ -330,8 +343,16 @@ useEffect(() => {
   function deleteCrate(id) {
     const crate = selectedJob.crates.find(c => c.id === id);
     if (!confirm(`Delete crate ${id}? This will delete ${crate.items.length} items and ${crate.photos.length} crate photos.`)) return;
+
+    crate.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
+    crate.items.forEach(item => {
+      item.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
+    });
+
     updateJob({ ...selectedJob, crates: selectedJob.crates.filter(c => c.id !== id) });
-    setSelectedCrateId("");
+    if (id === selectedCrateId) {
+      setSelectedCrateId("");
+    }
   }
 
   function addItem() {
@@ -360,54 +381,79 @@ useEffect(() => {
   function deleteItem(id) {
     const item = selectedCrate.items.find(i => i.id === id);
     if (!confirm(`Delete item ${id}? This will delete ${item.photos.length} item photos.`)) return;
+
+    item.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
+
     updateCrate({ ...selectedCrate, items: selectedCrate.items.filter(i => i.id !== id) });
   }
 
   async function compressImage(file) {
-  return new Promise((resolve) => {
-    const img = new Image();
+    return new Promise((resolve) => {
+      const img = new Image();
+      const objectUrl = URL.createObjectURL(file);
 
-    img.onload = () => {
-      const canvas = document.createElement("canvas");
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
 
-      const maxWidth = 1200;
+        const maxWidth = 1200;
 
-      const scale = Math.min(1, maxWidth / img.width);
+        const scale = Math.min(1, maxWidth / img.width);
 
-      canvas.width = img.width * scale;
-      canvas.height = img.height * scale;
+        canvas.width = img.width * scale;
+        canvas.height = img.height * scale;
 
-      const ctx = canvas.getContext("2d");
+        const ctx = canvas.getContext("2d");
 
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
 
-      resolve(
-        canvas.toDataURL("image/jpeg", 0.7)
-      );
-    };
+        URL.revokeObjectURL(objectUrl);
 
-    img.src = URL.createObjectURL(file);
-  });
-}
-
-async function readPhotos(files, callback) {
-  const photos = await Promise.all(
-    Array.from(files).map(async file => {
-      const id = uid();
-      const data = await compressImage(file);
-
-      await savePhoto(id, data);
-
-      return {
-        id,
-        name: file.name,
-        addedAt: new Date().toLocaleString(),
+        resolve(
+          canvas.toDataURL("image/jpeg", 0.7)
+        );
       };
-    })
-  );
 
-  callback(photos);
-}
+      img.onerror = () => {
+        console.error("Unable to load image:", file.name);
+        URL.revokeObjectURL(objectUrl);
+        resolve(null);
+      };
+
+      img.src = objectUrl;
+    });
+  }
+
+  async function readPhotos(files, callback) {
+    const photos = await Promise.all(
+      Array.from(files).map(async file => {
+        const id = uid();
+        const data = await compressImage(file);
+
+        if (!data) {
+          // Image failed to load/decode — skip it instead of saving junk.
+          return null;
+        }
+
+        await savePhoto(id, data);
+
+        return {
+          id,
+          name: file.name,
+          addedAt: new Date().toLocaleString(),
+        };
+      })
+    );
+
+    const validPhotos = photos.filter(Boolean);
+
+    if (photos.length !== validPhotos.length) {
+      alert("One or more photos couldn't be processed and were skipped.");
+    }
+
+    if (validPhotos.length) {
+      callback(validPhotos);
+    }
+  }
 
   function addCratePhotos(files) {
     readPhotos(files, photos => updateCrate({ ...selectedCrate, photos: [...selectedCrate.photos, ...photos] }));
@@ -415,6 +461,7 @@ async function readPhotos(files, callback) {
 
   function deleteCratePhoto(id) {
     if (!confirm("Delete this crate photo?")) return;
+    deletePhoto(id).catch(error => console.error("Unable to delete photo from storage:", error));
     updateCrate({ ...selectedCrate, photos: selectedCrate.photos.filter(p => p.id !== id) });
   }
 
@@ -427,6 +474,7 @@ async function readPhotos(files, callback) {
 
   function deleteItemPhoto(itemId, photoId) {
     if (!confirm("Delete this item photo?")) return;
+    deletePhoto(photoId).catch(error => console.error("Unable to delete photo from storage:", error));
     updateCrate({
       ...selectedCrate,
       items: selectedCrate.items.map(i => i.id === itemId ? { ...i, photos: i.photos.filter(p => p.id !== photoId) } : i)
@@ -484,11 +532,11 @@ async function readPhotos(files, callback) {
               </button>
               <button className="danger small" onClick={() => deleteJob(job.id)}>Delete</button>
               <button
-  className="primary small"
-  onClick={() => exportJobPdf(job)}
->
-  Export PDF
-</button>
+                className="primary small"
+                onClick={() => exportJobPdf(job)}
+              >
+                Export PDF
+              </button>
             </div>
           ))}
         </section>
@@ -510,33 +558,33 @@ async function readPhotos(files, callback) {
               <button onClick={exportCSV}>Export CSV</button>
 
               <details className="collapse-section" open>
-  <summary>
-    Crates ({selectedJob.crates.length})
-  </summary>
+                <summary>
+                  Crates ({selectedJob.crates.length})
+                </summary>
 
-  <div className="collapse-content">
-    {selectedJob.crates.map(crate => (
-      <div className="crate-line" key={crate.id}>
-        <button
-          className="crate-card"
-          onClick={() => setSelectedCrateId(crate.id)}
-        >
-          <h3>{crate.id}</h3>
-          <p>
-            {crate.photos.length} crate photos • {crate.items.length} items
-          </p>
-        </button>
+                <div className="collapse-content">
+                  {selectedJob.crates.map(crate => (
+                    <div className="crate-line" key={crate.id}>
+                      <button
+                        className="crate-card"
+                        onClick={() => setSelectedCrateId(crate.id)}
+                      >
+                        <h3>{crate.id}</h3>
+                        <p>
+                          {crate.photos.length} crate photos • {crate.items.length} items
+                        </p>
+                      </button>
 
-        <button
-          className="danger small"
-          onClick={() => deleteCrate(crate.id)}
-        >
-          Delete
-        </button>
-      </div>
-    ))}
-  </div>
-</details>
+                      <button
+                        className="danger small"
+                        onClick={() => deleteCrate(crate.id)}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </details>
             </>
           )}
 
@@ -583,7 +631,7 @@ async function readPhotos(files, callback) {
                   <div className="photo-grid">
                     {item.photos.map(photo => (
                       <div className="photo-wrap" key={photo.id}>
-                        <img src={photo.data} alt={photo.name} />
+                        <StoredPhoto photo={photo} />
                         <button className="danger small" onClick={() => deleteItemPhoto(item.id, photo.id)}>Delete</button>
                       </div>
                     ))}
