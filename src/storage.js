@@ -10,6 +10,7 @@ import {
   getDocs,
   setDoc,
   deleteDoc,
+  onSnapshot,
 } from "firebase/firestore";
 import {
   ref,
@@ -32,24 +33,27 @@ export function onAuthChange(callback) {
   return onAuthStateChanged(auth, callback);
 }
 
-export async function saveJobs(jobs) {
-  const snapshot = await getDocs(collection(db, JOBS_COLLECTION));
-  const existingIds = snapshot.docs.map(d => d.id);
-  const currentIds = jobs.map(j => j.id);
+// Every job is its own document, so saving one job never touches the others.
+export async function saveJob(job) {
+  await setDoc(doc(db, JOBS_COLLECTION, job.id), job);
+}
 
-  await Promise.all(
-    jobs.map(job => setDoc(doc(db, JOBS_COLLECTION, job.id), job))
-  );
-
-  const removedIds = existingIds.filter(id => !currentIds.includes(id));
-  await Promise.all(
-    removedIds.map(id => deleteDoc(doc(db, JOBS_COLLECTION, id)))
-  );
+export async function removeJob(id) {
+  await deleteDoc(doc(db, JOBS_COLLECTION, id));
 }
 
 export async function loadJobs() {
   const snapshot = await getDocs(collection(db, JOBS_COLLECTION));
   return snapshot.docs.map(d => d.data());
+}
+
+// Live updates: runs once right away, then again whenever anyone changes a job.
+export function subscribeJobs(onData, onError) {
+  return onSnapshot(
+    collection(db, JOBS_COLLECTION),
+    snapshot => onData(snapshot.docs.map(d => d.data())),
+    onError
+  );
 }
 
 export async function savePhoto(id, data) {

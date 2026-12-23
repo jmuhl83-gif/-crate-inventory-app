@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { jsPDF } from "jspdf";
 import "./App.css";
 import {
-  loadJobs,
-  saveJobs,
+  subscribeJobs,
+  saveJob,
+  removeJob,
   savePhoto,
   loadPhoto,
   deletePhoto,
@@ -12,6 +13,7 @@ import {
 } from "./storage";
 import Login from "./Login";
 import { migrateLegacyData } from "./migrate";
+import { mergeRemote, sortJobs, nextNumber } from "./jobUtils";
 
 const blankJob = { name: "", client: "", jobNumber: "", cratePrefix: "" };
 
@@ -61,58 +63,188 @@ function App() {
   const [selectedCrateId, setSelectedCrateId] = useState("");
   const [saved, setSaved] = useState(true);
 
+  // Always-current copies used by the saving code.
+  const jobsRef = useRef([]);
+  const dirtyRef = useRef(new Set()); // jobs edited on this screen, not saved yet
+  const deletingRef = useRef(new Set()); // jobs deleted here, not removed from the cloud yet
+  const timerRef = useRef(null);
+  const chainRef = useRef(Promise.resolve());
+
   useEffect(() => {
     const unsubscribe = onAuthChange(setUser);
     return unsubscribe;
   }, []);
 
+  // Once logged in: import any old on-device data, then listen for live changes.
   useEffect(() => {
-    if (!user) return;
+    if (!user) {
+      jobsRef.current = [];
+      dirtyRef.current = new Set();
+      deletingRef.current = new Set();
+      setJobs([]);
+      setStorageReady(false);
+      setSelectedJobId("");
+      setSelectedCrateId("");
+      return;
+    }
 
-    async function restoreJobs() {
+    let cancelled = false;
+    let unsubscribe = () => {};
+
+    async function start() {
       try {
-        try {
-          await migrateLegacyData();
-        } catch (error) {
-          console.error("Legacy data import failed:", error);
-        }
-
-        const storedJobs = await loadJobs();
-        setJobs(storedJobs);
+        await migrateLegacyData();
       } catch (error) {
-        console.error("Unable to load saved jobs:", error);
-      } finally {
-        setStorageReady(true);
+        console.error("Legacy data import failed:", error);
+      }
+
+      if (cancelled) return;
+
+      unsubscribe = subscribeJobs(
+        remoteJobs => {
+          const merged = mergeRemote(
+            jobsRef.current,
+            remoteJobs,
+            dirtyRef.current,
+            deletingRef.current
+          );
+          jobsRef.current = merged;
+          setJobs(merged);
+          setStorageReady(true);
+        },
+        error => {
+          console.error("Unable to load jobs:", error);
+          setStorageReady(true);
+        }
+      );
+    }
+
+    start();
+
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, [user]);
+
+  // Save right away when the phone switches to another app or the tab is hidden.
+  useEffect(() => {
+    function flushWhenHidden() {
+      if (
+        document.visibilityState === "hidden" &&
+        (dirtyRef.current.size || deletingRef.current.size)
+      ) {
+        scheduleFlush(0);
       }
     }
 
-    restoreJobs();
-  }, [user]);
+    document.addEventListener("visibilitychange", flushWhenHidden);
+    return () => document.removeEventListener("visibilitychange", flushWhenHidden);
+  }, []);
 
-  useEffect(() => {
-    if (!storageReady) return;
+  async function doFlush() {
+    const ids = Array.from(dirtyRef.current);
+    const deleteIds = Array.from(deletingRef.current);
 
+    if (!ids.length && !deleteIds.length) {
+      setSaved(true);
+      return;
+    }
+
+    dirtyRef.current = new Set();
+    const byId = new Map(jobsRef.current.map(job => [job.id, job]));
+    let failed = false;
+
+    await Promise.all([
+      ...ids.map(async id => {
+        const job = byId.get(id);
+        if (!job) return;
+
+        try {
+          await saveJob(job);
+        } catch (error) {
+          console.error("Unable to save job:", error);
+          dirtyRef.current.add(id);
+          failed = true;
+        }
+      }),
+      ...deleteIds.map(async id => {
+        try {
+          await removeJob(id);
+          deletingRef.current.delete(id);
+        } catch (error) {
+          console.error("Unable to delete job:", error);
+          failed = true;
+        }
+      }),
+    ]);
+
+    if (failed) {
+      setSaved(false);
+      scheduleFlush(5000);
+    } else if (!dirtyRef.current.size && !deletingRef.current.size) {
+      setSaved(true);
+    }
+  }
+
+  function scheduleFlush(delay = 500) {
+    clearTimeout(timerRef.current);
+    timerRef.current = setTimeout(() => {
+      chainRef.current = chainRef.current
+        .then(doFlush)
+        .catch(error => console.error("Save failed:", error));
+    }, delay);
+  }
+
+  // Replace the job list after an edit made on this screen.
+  function setLocalJobs(nextJobs, { changed = [], removed = [] } = {}) {
+    changed.forEach(id => dirtyRef.current.add(id));
+    removed.forEach(id => {
+      dirtyRef.current.delete(id);
+      deletingRef.current.add(id);
+    });
+
+    jobsRef.current = nextJobs;
+    setJobs(nextJobs);
     setSaved(false);
+    scheduleFlush();
+  }
 
-    const timer = setTimeout(async () => {
-      try {
-        await saveJobs(jobs);
-        setSaved(true);
-      } catch (error) {
-        console.error("Unable to save jobs:", error);
-        setSaved(false);
-      }
-    }, 500);
+  // Change one job, always starting from the very latest version of it.
+  function mutateJob(jobId, change) {
+    const current = jobsRef.current;
+    const job = current.find(j => j.id === jobId);
+    if (!job) return;
 
-    return () => clearTimeout(timer);
-  }, [jobs, storageReady]);
+    const updated = change(job);
+    setLocalJobs(
+      current.map(j => (j.id === jobId ? updated : j)),
+      { changed: [jobId] }
+    );
+  }
+
+  function mutateCrate(jobId, crateId, change) {
+    mutateJob(jobId, job => ({
+      ...job,
+      crates: job.crates.map(c => (c.id === crateId ? change(c) : c)),
+    }));
+  }
+
+  async function handleLogout() {
+    clearTimeout(timerRef.current);
+
+    try {
+      chainRef.current = chainRef.current.then(doFlush);
+      await chainRef.current;
+    } catch (error) {
+      console.error("Save before logout failed:", error);
+    }
+
+    await logout();
+  }
 
   const selectedJob = jobs.find(j => j.id === selectedJobId);
   const selectedCrate = selectedJob?.crates.find(c => c.id === selectedCrateId);
-
-  function updateJob(job) {
-    setJobs(jobs.map(j => j.id === job.id ? job : j));
-  }
 
   async function exportJobPdf(job) {
     const doc = new jsPDF();
@@ -132,7 +264,7 @@ function App() {
       return new Promise((resolve, reject) => {
         const image = new Image();
 
-        // Photos now live at remote Firebase Storage URLs, so we need
+        // Photos live at remote Firebase Storage URLs, so we need
         // CORS mode enabled or the canvas below will throw a
         // SecurityError when we try to read its pixel data.
         image.crossOrigin = "anonymous";
@@ -331,22 +463,26 @@ function App() {
     doc.save(`${safeFileName}-Inventory.pdf`);
   }
 
-  function updateCrate(crate) {
-    updateJob({ ...selectedJob, crates: selectedJob.crates.map(c => c.id === crate.id ? crate : c) });
-  }
-
   function createJob() {
     if (!jobForm.name || !jobForm.client || !jobForm.cratePrefix) return alert("Job name, client, and crate prefix are required.");
 
-    const job = { id: uid(), ...jobForm, crates: [], createdAt: new Date().toLocaleString() };
-    setJobs([job, ...jobs]);
+    const job = {
+      id: uid(),
+      ...jobForm,
+      crates: [],
+      createdAt: new Date().toLocaleString(),
+      createdMs: Date.now(),
+    };
+
+    setLocalJobs(sortJobs([job, ...jobsRef.current]), { changed: [job.id] });
     setSelectedJobId(job.id);
     setSelectedCrateId("");
     setJobForm(blankJob);
   }
 
   function deleteJob(id) {
-    const job = jobs.find(j => j.id === id);
+    const job = jobsRef.current.find(j => j.id === id);
+    if (!job) return;
     if (!confirm(`Delete job "${job.name}" and all crates, items, and photos?`)) return;
 
     job.crates.forEach(crate => {
@@ -356,20 +492,41 @@ function App() {
       });
     });
 
-    setJobs(jobs.filter(j => j.id !== id));
+    setLocalJobs(
+      jobsRef.current.filter(j => j.id !== id),
+      { removed: [id] }
+    );
     setSelectedJobId("");
     setSelectedCrateId("");
   }
 
   function createCrate() {
-    const num = String(selectedJob.crates.length + 1).padStart(4, "0");
-    const crate = { id: `${selectedJob.cratePrefix}-${num}`, photos: [], items: [], notes: "", createdAt: new Date().toLocaleString() };
-    updateJob({ ...selectedJob, crates: [...selectedJob.crates, crate] });
-    setSelectedCrateId(crate.id);
+    if (!selectedJob) return;
+
+    let newCrateId = "";
+
+    mutateJob(selectedJob.id, job => {
+      const num = String(nextNumber(job.crates, /-(\d+)$/)).padStart(4, "0");
+      const crate = {
+        id: `${job.cratePrefix}-${num}`,
+        photos: [],
+        items: [],
+        notes: "",
+        createdAt: new Date().toLocaleString(),
+      };
+
+      newCrateId = crate.id;
+      return { ...job, crates: [...job.crates, crate] };
+    });
+
+    if (newCrateId) setSelectedCrateId(newCrateId);
   }
 
   function deleteCrate(id) {
+    if (!selectedJob) return;
+
     const crate = selectedJob.crates.find(c => c.id === id);
+    if (!crate) return;
     if (!confirm(`Delete crate ${id}? This will delete ${crate.items.length} items and ${crate.photos.length} crate photos.`)) return;
 
     crate.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
@@ -377,42 +534,55 @@ function App() {
       item.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
     });
 
-    updateJob({ ...selectedJob, crates: selectedJob.crates.filter(c => c.id !== id) });
+    mutateJob(selectedJob.id, job => ({
+      ...job,
+      crates: job.crates.filter(c => c.id !== id),
+    }));
+
     if (id === selectedCrateId) {
       setSelectedCrateId("");
     }
   }
 
   function addItem() {
-    const num = String(selectedCrate.items.length + 1).padStart(3, "0");
-    const item = {
-      id: `${selectedCrate.id}-I${num}`,
-      description: "",
-      manufacturer: "",
-      model: "",
-      serial: "",
-      quantity: 1,
-      condition: "New / Good",
-      notes: "",
-      photos: []
-    };
-    updateCrate({ ...selectedCrate, items: [...selectedCrate.items, item] });
-  }
+    if (!selectedCrate) return;
 
-  function updateItem(id, field, value) {
-    updateCrate({
-      ...selectedCrate,
-      items: selectedCrate.items.map(i => i.id === id ? { ...i, [field]: value } : i)
+    mutateCrate(selectedJobId, selectedCrateId, crate => {
+      const num = String(nextNumber(crate.items, /-I(\d+)$/)).padStart(3, "0");
+      const item = {
+        id: `${crate.id}-I${num}`,
+        description: "",
+        manufacturer: "",
+        model: "",
+        serial: "",
+        quantity: 1,
+        condition: "New / Good",
+        notes: "",
+        photos: []
+      };
+
+      return { ...crate, items: [...crate.items, item] };
     });
   }
 
+  function updateItem(id, field, value) {
+    mutateCrate(selectedJobId, selectedCrateId, crate => ({
+      ...crate,
+      items: crate.items.map(i => i.id === id ? { ...i, [field]: value } : i)
+    }));
+  }
+
   function deleteItem(id) {
-    const item = selectedCrate.items.find(i => i.id === id);
+    const item = selectedCrate?.items.find(i => i.id === id);
+    if (!item) return;
     if (!confirm(`Delete item ${id}? This will delete ${item.photos.length} item photos.`)) return;
 
     item.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
 
-    updateCrate({ ...selectedCrate, items: selectedCrate.items.filter(i => i.id !== id) });
+    mutateCrate(selectedJobId, selectedCrateId, crate => ({
+      ...crate,
+      items: crate.items.filter(i => i.id !== id)
+    }));
   }
 
   async function compressImage(file) {
@@ -483,29 +653,48 @@ function App() {
   }
 
   function addCratePhotos(files) {
-    readPhotos(files, photos => updateCrate({ ...selectedCrate, photos: [...selectedCrate.photos, ...photos] }));
+    // Remember which crate this was for, in case you tap somewhere else while it uploads.
+    const jobId = selectedJobId;
+    const crateId = selectedCrateId;
+
+    readPhotos(files, photos =>
+      mutateCrate(jobId, crateId, crate => ({
+        ...crate,
+        photos: [...crate.photos, ...photos]
+      }))
+    );
   }
 
   function deleteCratePhoto(id) {
     if (!confirm("Delete this crate photo?")) return;
     deletePhoto(id).catch(error => console.error("Unable to delete photo from storage:", error));
-    updateCrate({ ...selectedCrate, photos: selectedCrate.photos.filter(p => p.id !== id) });
+
+    mutateCrate(selectedJobId, selectedCrateId, crate => ({
+      ...crate,
+      photos: crate.photos.filter(p => p.id !== id)
+    }));
   }
 
   function addItemPhotos(itemId, files) {
-    readPhotos(files, photos => updateCrate({
-      ...selectedCrate,
-      items: selectedCrate.items.map(i => i.id === itemId ? { ...i, photos: [...i.photos, ...photos] } : i)
-    }));
+    const jobId = selectedJobId;
+    const crateId = selectedCrateId;
+
+    readPhotos(files, photos =>
+      mutateCrate(jobId, crateId, crate => ({
+        ...crate,
+        items: crate.items.map(i => i.id === itemId ? { ...i, photos: [...i.photos, ...photos] } : i)
+      }))
+    );
   }
 
   function deleteItemPhoto(itemId, photoId) {
     if (!confirm("Delete this item photo?")) return;
     deletePhoto(photoId).catch(error => console.error("Unable to delete photo from storage:", error));
-    updateCrate({
-      ...selectedCrate,
-      items: selectedCrate.items.map(i => i.id === itemId ? { ...i, photos: i.photos.filter(p => p.id !== photoId) } : i)
-    });
+
+    mutateCrate(selectedJobId, selectedCrateId, crate => ({
+      ...crate,
+      items: crate.items.map(i => i.id === itemId ? { ...i, photos: i.photos.filter(p => p.id !== photoId) } : i)
+    }));
   }
 
   function exportCSV() {
@@ -546,8 +735,10 @@ function App() {
           <p>Field Inventory MVP</p>
         </div>
         <div className="topbar-right">
-          <span className={saved ? "saved" : "saving"}>{saved ? "● All changes saved" : "● Saving..."}</span>
-          <button className="secondary small" onClick={logout}>Log Out</button>
+          <span className={saved ? "saved" : "saving"}>
+            {!storageReady ? "● Loading jobs..." : saved ? "● All changes saved" : "● Saving..."}
+          </span>
+          <button className="secondary small" onClick={handleLogout}>Log Out</button>
         </div>
       </header>
 

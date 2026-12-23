@@ -1,5 +1,5 @@
 import { openDB } from "idb";
-import { loadJobs, saveJobs, savePhoto } from "./storage";
+import { loadJobs, saveJob, savePhoto } from "./storage";
 
 const FLAG = "cratepro-legacy-migrated";
 
@@ -52,8 +52,8 @@ export async function migrateLegacyData() {
     const cloudIds = new Set(cloudJobs.map(j => j.id));
     const toAdd = legacyJobs.filter(j => !cloudIds.has(j.id));
 
-    if (toAdd.length) {
-      await saveJobs([...cloudJobs, ...toAdd]);
+    for (const job of toAdd) {
+      await saveJob(job);
     }
 
     try { localStorage.setItem(FLAG, "1"); } catch { /* ignore */ }
