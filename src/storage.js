@@ -1,40 +1,68 @@
-import { openDB } from "idb";
- 
-const DB_NAME = "cratepro";
- 
-const dbPromise = openDB(DB_NAME, 2, {
-  upgrade(db) {
-    if (!db.objectStoreNames.contains("jobs")) {
-      db.createObjectStore("jobs");
-    }
- 
-    if (!db.objectStoreNames.contains("photos")) {
-      db.createObjectStore("photos");
-    }
-  },
-});
- 
+import { auth, db, storage } from "./firebase";
+import {
+  signInWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged,
+} from "firebase/auth";
+import {
+  collection,
+  doc,
+  getDocs,
+  setDoc,
+  deleteDoc,
+} from "firebase/firestore";
+import {
+  ref,
+  uploadString,
+  getDownloadURL,
+  deleteObject,
+} from "firebase/storage";
+
+const JOBS_COLLECTION = "jobs";
+
+export function login(email, password) {
+  return signInWithEmailAndPassword(auth, email, password);
+}
+
+export function logout() {
+  return signOut(auth);
+}
+
+export function onAuthChange(callback) {
+  return onAuthStateChanged(auth, callback);
+}
+
 export async function saveJobs(jobs) {
-  const db = await dbPromise;
-  await db.put("jobs", jobs, "all-jobs");
+  const snapshot = await getDocs(collection(db, JOBS_COLLECTION));
+  const existingIds = snapshot.docs.map(d => d.id);
+  const currentIds = jobs.map(j => j.id);
+
+  await Promise.all(
+    jobs.map(job => setDoc(doc(db, JOBS_COLLECTION, job.id), job))
+  );
+
+  const removedIds = existingIds.filter(id => !currentIds.includes(id));
+  await Promise.all(
+    removedIds.map(id => deleteDoc(doc(db, JOBS_COLLECTION, id)))
+  );
 }
- 
+
 export async function loadJobs() {
-  const db = await dbPromise;
-  return (await db.get("jobs", "all-jobs")) || [];
+  const snapshot = await getDocs(collection(db, JOBS_COLLECTION));
+  return snapshot.docs.map(d => d.data());
 }
- 
+
 export async function savePhoto(id, data) {
-  const db = await dbPromise;
-  await db.put("photos", data, id);
+  const photoRef = ref(storage, `photos/${id}`);
+  await uploadString(photoRef, data, "data_url");
 }
- 
+
 export async function loadPhoto(id) {
-  const db = await dbPromise;
-  return await db.get("photos", id);
+  const photoRef = ref(storage, `photos/${id}`);
+  return await getDownloadURL(photoRef);
 }
- 
+
 export async function deletePhoto(id) {
-  const db = await dbPromise;
-  await db.delete("photos", id);
+  const photoRef = ref(storage, `photos/${id}`);
+  await deleteObject(photoRef);
 }

@@ -1,7 +1,17 @@
 import { useEffect, useMemo, useState } from "react";
 import { jsPDF } from "jspdf";
 import "./App.css";
-import { loadJobs, saveJobs, savePhoto, loadPhoto, deletePhoto } from "./storage";
+import {
+  loadJobs,
+  saveJobs,
+  savePhoto,
+  loadPhoto,
+  deletePhoto,
+  onAuthChange,
+  logout,
+} from "./storage";
+import Login from "./Login";
+import { migrateLegacyData } from "./migrate";
 
 const blankJob = { name: "", client: "", jobNumber: "", cratePrefix: "" };
 
@@ -43,6 +53,7 @@ function StoredPhoto({ photo }) {
 }
 
 function App() {
+  const [user, setUser] = useState(undefined); // undefined = checking, null = logged out
   const [jobs, setJobs] = useState([]);
   const [storageReady, setStorageReady] = useState(false);
   const [jobForm, setJobForm] = useState(blankJob);
@@ -51,8 +62,21 @@ function App() {
   const [saved, setSaved] = useState(true);
 
   useEffect(() => {
+    const unsubscribe = onAuthChange(setUser);
+    return unsubscribe;
+  }, []);
+
+  useEffect(() => {
+    if (!user) return;
+
     async function restoreJobs() {
       try {
+        try {
+          await migrateLegacyData();
+        } catch (error) {
+          console.error("Legacy data import failed:", error);
+        }
+
         const storedJobs = await loadJobs();
         setJobs(storedJobs);
       } catch (error) {
@@ -63,7 +87,7 @@ function App() {
     }
 
     restoreJobs();
-  }, []);
+  }, [user]);
 
   useEffect(() => {
     if (!storageReady) return;
@@ -107,6 +131,11 @@ function App() {
     function photoToJpeg(dataUrl) {
       return new Promise((resolve, reject) => {
         const image = new Image();
+
+        // Photos now live at remote Firebase Storage URLs, so we need
+        // CORS mode enabled or the canvas below will throw a
+        // SecurityError when we try to read its pixel data.
+        image.crossOrigin = "anonymous";
 
         image.onload = () => {
           const maxWidth = 1400;
@@ -320,7 +349,6 @@ function App() {
     const job = jobs.find(j => j.id === id);
     if (!confirm(`Delete job "${job.name}" and all crates, items, and photos?`)) return;
 
-    // Clean up every photo belonging to this job before dropping it.
     job.crates.forEach(crate => {
       crate.photos.forEach(photo => deletePhoto(photo.id).catch(() => {}));
       crate.items.forEach(item => {
@@ -430,7 +458,6 @@ function App() {
         const data = await compressImage(file);
 
         if (!data) {
-          // Image failed to load/decode — skip it instead of saving junk.
           return null;
         }
 
@@ -503,6 +530,14 @@ function App() {
     };
   }, [selectedJob]);
 
+  if (user === undefined) {
+    return <div className="app-loading">Loading...</div>;
+  }
+
+  if (!user) {
+    return <Login />;
+  }
+
   return (
     <div className="app">
       <header className="topbar">
@@ -510,7 +545,10 @@ function App() {
           <h1>CratePro</h1>
           <p>Field Inventory MVP</p>
         </div>
-        <span className={saved ? "saved" : "saving"}>{saved ? "● All changes saved" : "● Saving..."}</span>
+        <div className="topbar-right">
+          <span className={saved ? "saved" : "saving"}>{saved ? "● All changes saved" : "● Saving..."}</span>
+          <button className="secondary small" onClick={logout}>Log Out</button>
+        </div>
       </header>
 
       <main className="layout">
